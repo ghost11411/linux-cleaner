@@ -5,7 +5,7 @@ YELLOW="\033[1;33m"
 RED="\033[0;31m"
 ENDCOLOR="\033[0m"
 echo -e $RED"=====================Kali-Cleaner==================================="$ENDCOLOR
-echo -e $RED"	         Little cleaner for Kali by SuvZ         	 	 "$ENDCOLOR
+echo -e $RED"	         Little cleaner for Kali by Ghost         	 	 "$ENDCOLOR
 echo -e $RED"===================================================================="$ENDCOLOR
 echo -e
 echo -e
