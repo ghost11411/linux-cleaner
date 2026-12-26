@@ -5,7 +5,7 @@
 set -u
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
-# Optional folder to treat as "/", for example a mounted disk image or the tests.
+# Optional folder to treat as "/", for example a mounted disk image.
 # The apt, dpkg and journal commands do not use it.
 ROOT=${CLEANER_ROOT:-}
 LOG_DAYS=7
