@@ -1,6 +1,6 @@
 # Linux Helper Script
 
-Updates, repairs, cleans and checks Kali, Debian and Ubuntu. Before it changes anything it shows what would change and asks **Y or N**. Afterwards it lists what passed and what failed.
+Updates, repairs, cleans, checks and sets up Kali, Debian and Ubuntu. Before it changes anything it shows what would change and asks **Y or N**. Afterwards it lists what passed and what failed.
 
 ## Use
 
@@ -32,7 +32,7 @@ This opens a menu. To skip the menu, name a mode, for example `sudo bash linux-h
 
 ### Check
 
-These only look. The network check offers to restart the network service if something is wrong, and asks first.
+These only look. The network check can restart the network service and the disk check can install its tool, but both ask first.
 
 | Mode | What it shows |
 | --- | --- |
@@ -40,6 +40,19 @@ These only look. The network check offers to restart the network service if some
 | `--security` | Extra admin accounts, empty passwords, risky SSH settings, a missing firewall, and ports other computers may reach |
 | `--network` | If the address, router, internet and DNS work |
 | `--big-files` | The largest files over 100 MB and the largest folders |
+| `--disk-health` | If a disk is failing or worn out. Offers to install `smartmontools` if it is missing |
+
+### Fix and set up
+
+| Mode | What it does |
+| --- | --- |
+| `--fix` | Opens a menu with the four fixes below |
+| `--fix-sound` | Restarts your sound service and turns off mute |
+| `--fix-clock` | Sets the clock from the internet |
+| `--fix-apt-lock` | Shows which program is using APT, waits for it, and finishes interrupted installs |
+| `--fix-kali-sources` | Adds a missing Kali package source, or replaces an old signing key |
+| `--startup` | Shows what is slow at startup and offers to turn off services you may not need |
+| `--setup` | Installs groups of software you pick: everyday tools, media and office, programming, and Kali tool sets on Kali |
 
 ### Options
 
@@ -56,6 +69,9 @@ These only look. The network check offers to restart the network service if some
 - Old kernel removal keeps the running kernel and the newest one. If those are the same, it also keeps the one before. It stops if anything else would be removed too.
 - Upgrades keep config files you have edited, and always list every package that would be removed.
 - After an update, the script says if a restart is needed.
+- The APT lock fix never stops a running install or deletes lock files, because that can break packages.
+- The Kali key is only used if its fingerprint matches the one [published by Kali](https://www.kali.org/blog/new-kali-archive-signing-key/).
+- `--startup` only offers services from a short list, and shows how to undo each change.
 - The security check covers common mistakes. It is not a full security audit.
 - Rotated logs can matter for an investigation. Skip `--deep` if you need them.
 - The exit code is 0 when everything worked, 1 if something failed, the network is still broken or the script could not run, and 2 for a wrong option.

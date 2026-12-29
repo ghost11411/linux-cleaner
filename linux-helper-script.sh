@@ -1,5 +1,5 @@
 #!/bin/bash
-# linux-helper-script: updates, repairs, checks and cleans Kali, Debian and Ubuntu.
+# linux-helper-script: updates, repairs, cleans, checks and sets up Kali, Debian and Ubuntu.
 # Shows what would change, asks Y or N, then reports what passed and what failed.
 
 set -u
@@ -18,6 +18,42 @@ DEEP=("${STANDARD[@]}" old_kernels journal old_logs crash)
 # Keep config files that were edited on this system when a package is upgraded.
 KEEP_CONFIG=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
+# Services many computers can start without, and what each is for. Only these are
+# offered by --startup, so nothing important can be turned off by mistake.
+declare -A OPTIONAL_SERVICE=(
+    [NetworkManager-wait-online]="holds up startup until the network works. Keep it if you use network drives"
+    [systemd-networkd-wait-online]="holds up startup until the network works. Keep it if you use network drives"
+    [bluetooth]="Bluetooth headphones, mice and keyboards"
+    [cups]="printing"
+    [cups-browsed]="finds printers on the network"
+    [avahi-daemon]="finds devices on the local network"
+    [ModemManager]="mobile internet with a SIM card"
+    [apache2]="web server"
+    [nginx]="web server"
+    [mariadb]="database"
+    [mysql]="database"
+    [postgresql]="database"
+    [docker]="containers"
+    [smbd]="shares files with Windows computers"
+)
+
+# New computer setup: a name and its packages for each group. The Kali groups are
+# only offered on Kali.
+SETUP_NAMES=("Everyday tools" "Media and office" "Programming")
+SETUP_PACKAGES=(
+    "git curl wget unzip 7zip htop tmux tree"
+    "vlc gimp libreoffice"
+    "build-essential python3-pip python3-venv pipx"
+)
+KALI_NAMES=("Kali: web testing" "Kali: Wi-Fi testing" "Kali: password testing"
+    "Kali: forensics" "Kali: information gathering" "Kali: large set of tools (many GB)")
+KALI_PACKAGES=(kali-tools-web kali-tools-wireless kali-tools-passwords
+    kali-tools-forensics kali-tools-information-gathering kali-linux-large)
+
+# Fingerprint from https://www.kali.org/blog/new-kali-archive-signing-key/
+KALI_KEY=827C8569F2518CC677FECA1AED65462EC8D5E4C5
+KALI_KEY_URL=https://archive.kali.org/archive-keyring.gpg
+
 declare -A LABEL=(
     [trash]="Trash of every user"
     [thumbnails]="Thumbnail cache"
@@ -31,6 +67,7 @@ declare -A LABEL=(
     [old_kernels]="Old kernels"
     [upgrade]="Updates"
     [full_upgrade]="Full upgrade"
+    [setup]="New software"
     [repair]="Broken or half-installed packages"
 )
 declare -A COUNT SIZE ITEMS NOTE SCAN_ERROR
@@ -53,6 +90,12 @@ Modes (with no mode, a menu is shown):
   --security      accounts, SSH, firewall and open ports
   --network       find network problems, and offer to restart the network service
   --big-files     list the largest files and folders
+  --disk-health   warn if a disk is starting to fail
+  --startup       show what slows down startup, and offer to turn services off
+  --fix           common fixes: sound, clock, APT lock, Kali package sources
+                  (or go straight to one: --fix-sound, --fix-clock,
+                  --fix-apt-lock, --fix-kali-sources)
+  --setup         new computer: pick groups of software to install
   --quick         trash, thumbnails, APT cache, old temporary files
   --standard      quick, plus unused packages and leftover package config
   --deep          standard, plus old kernels, old journal entries, rotated logs,
@@ -263,6 +306,7 @@ scan() {
         upgrade) scan_upgrade "$task" upgrade --with-new-pkgs ;;
         full_upgrade) scan_upgrade "$task" full-upgrade ;;
         repair) scan_upgrade "$task" --fix-broken install ;;
+        setup) scan_upgrade "$task" install "${setup_packages[@]}" ;;
         old_kernels) scan_old_kernels ;;
         old_configs)
             if ! out=$(set -o pipefail; leftover_configs 2>&1); then
@@ -304,6 +348,7 @@ run_task() {
     case "$1" in
         upgrade) apt-get -y "${KEEP_CONFIG[@]}" upgrade --with-new-pkgs ;;
         full_upgrade) apt-get -y "${KEEP_CONFIG[@]}" full-upgrade ;;
+        setup) apt-get -y "${KEEP_CONFIG[@]}" install "${setup_packages[@]}" ;;
         repair) dpkg --configure -a && apt-get -y --fix-broken install ;;
         old_kernels)
             mapfile -t packages <<< "${ITEMS[$1]}"
@@ -321,7 +366,7 @@ run_task() {
 # Runs a task and returns its output. Long package work is also shown live.
 run_and_capture() {
     case "$1" in
-        upgrade|full_upgrade|repair|old_kernels)
+        upgrade|full_upgrade|repair|old_kernels|setup)
             (
                 set -o pipefail
                 run_task "$1" 2>&1 < /dev/null | while IFS= read -r line; do
@@ -563,6 +608,329 @@ list_sizes() { # reads "bytes<tab>path" lines
     done
 }
 
+# Asks before a fix. In a dry run it only says what it would ask.
+offer() {
+    if [ "$DRY_RUN" = yes ]; then
+        echo "Dry run: would ask: $1"
+        return 1
+    fi
+    ask "${YELLOW}$1${RESET}"
+}
+
+# Runs a command and prints whether it worked: description, command...
+step() {
+    local name=$1 output
+    shift
+    if output=$("$@" 2>&1 < /dev/null); then
+        echo "  ${GREEN}PASSED${RESET}  $name"
+    else
+        echo "  ${RED}FAILED${RESET}  $name: $(last_error "$output")"
+        return 1
+    fi
+}
+
+is_kali() { grep -Eqx 'ID="?kali"?' "$ROOT/etc/os-release" 2>/dev/null; }
+
+disk_health() {
+    local disk report result problems found=no
+    if ! command -v smartctl > /dev/null; then
+        echo "This needs the small tool smartmontools, which is not installed."
+        offer "Install smartmontools?" || return 0
+        step "Install smartmontools" apt-get -y install smartmontools || return 1
+        command -v smartctl > /dev/null || { echo "smartctl is still missing."; return 1; }
+        echo
+    fi
+    while read -r disk; do
+        found=yes
+        # The exit code of smartctl also counts old, harmless errors, so the
+        # report itself is read instead.
+        report=$(smartctl -H -A "$disk" 2>&1)
+        result=$(sed -nE 's/^(SMART overall-health self-assessment test result|SMART Health Status): *//p' <<< "$report" | head -n 1)
+        problems=$(awk '
+            $2 ~ /^(Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable)$/ && $10 + 0 > 0 { bad += $10 }
+            /^Media and Data Integrity Errors:/ { gsub(/,/, "", $NF); bad += $NF }
+            /^Percentage Used:/ { sub(/%/, "", $NF); used = $NF + 0 }
+            END {
+                if (bad > 0) printf "%.0f damaged spots or data errors", bad
+                if (bad > 0 && used >= 90) printf ", "
+                if (used >= 90) printf "%.0f%% of its expected life is used", used
+            }' <<< "$report")
+        if [ -z "$result" ]; then
+            note "$disk does not report its health. This is normal for virtual and some USB disks"
+        elif [ "$result" != PASSED ] && [ "$result" != OK ]; then
+            attention "$disk says it is failing. Back up your files now and replace it"
+        elif [ -n "$problems" ]; then
+            attention "$disk shows wear: $problems. Back up your files and plan to replace it"
+        else
+            good "$disk is healthy"
+        fi
+    done < <(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2 == "disk" && $1 !~ /\/(zram|loop|ram|nbd|fd)[0-9]/ { print $1 }')
+    [ "$found" = yes ] || note "No disks found to check"
+    return 0
+}
+
+startup_mode() {
+    local blame time name offered=no failed=0
+    if ! blame=$(systemd-analyze blame 2>&1); then
+        echo "Startup times could not be read: $(last_error "$blame")"
+        return 1
+    fi
+    systemd-analyze time 2>/dev/null | head -n 1
+    echo
+    echo "${BOLD}Slowest at startup${RESET} (many start side by side, so these do not add up)"
+    head -n 10 <<< "$blame"
+    echo
+    while IFS=$'\t' read -r -u 4 time name; do
+        [ -n "${OPTIONAL_SERVICE[$name]:-}" ] || continue
+        systemctl is-enabled --quiet "$name.service" 2>/dev/null || continue
+        offered=yes
+        echo "$name took $time. Used for: ${OPTIONAL_SERVICE[$name]}."
+        if offer "Stop starting $name with the computer?"; then
+            if step "Turn off $name at startup" systemctl disable "$name.service"; then
+                echo "          To undo: sudo systemctl enable $name.service"
+            else
+                failed=1
+            fi
+        fi
+        echo
+    done 4< <(awk '{ name = $NF; if (!sub(/\.service$/, "", name)) next
+        $NF = ""; gsub(/^ +| +$/, ""); print $0 "\t" name }' <<< "$blame")
+    [ "$offered" = yes ] || echo "None of these are services that are known to be safe to turn off."
+    return "$failed"
+}
+
+clock_synced() { [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; }
+
+wait_for_clock() {
+    local i
+    for i in {1..15}; do
+        clock_synced && return 0
+        sleep 2
+    done
+    echo "it has not synced yet. Check the internet connection with --network"
+    return 1
+}
+
+fix_clock() {
+    note "Time now: $(date '+%Y-%m-%d %H:%M'), time zone $(timedatectl show -p Timezone --value 2>/dev/null)"
+    note "Wrong time zone? List them with: timedatectl list-timezones. Then: sudo timedatectl set-timezone NAME"
+    if clock_synced; then
+        good "The clock is set from the internet"
+        return 0
+    fi
+    attention "The clock is not set from the internet"
+    echo
+    if [ "$(timedatectl show -p CanNTP --value 2>/dev/null)" = no ]; then
+        offer "Install systemd-timesyncd and set the clock from the internet?" || return 0
+        step "Install systemd-timesyncd" apt-get -y install systemd-timesyncd || return 1
+    else
+        offer "Set the clock from the internet?" || return 0
+    fi
+    step "Turn on automatic time" timedatectl set-ntp true || return 1
+    step "Set the clock" wait_for_clock
+}
+
+fix_sound() {
+    local user=${SUDO_USER:-} uid units=() unit
+    # Sound runs separately for each person, not for root.
+    uid=$(awk -F: -v user="$user" '$1 == user { print $3 }' "$ROOT/etc/passwd")
+    if [ -z "$uid" ] || [ "$uid" -eq 0 ]; then
+        echo "Run this with sudo from your own account, so the script knows whose sound to fix."
+        return 1
+    fi
+    if ! grep -q '\[' "$ROOT/proc/asound/cards" 2>/dev/null; then
+        attention "Linux finds no sound card. Check that sound is on in the BIOS, or update with --full-upgrade for newer drivers"
+        return 0
+    fi
+    good "Linux finds a sound card"
+    as_user() { runuser -u "$user" -- env "XDG_RUNTIME_DIR=/run/user/$uid" "$@"; }
+    for unit in pipewire wireplumber pipewire-pulse pulseaudio; do
+        as_user systemctl --user cat "$unit" > /dev/null 2>&1 && units+=("$unit")
+    done
+    if [ ${#units[@]} -eq 0 ]; then
+        attention "No sound service found. Install one with: sudo apt install pipewire-audio"
+        return 0
+    fi
+    echo
+    offer "Restart the sound of $user and turn off mute? Playing sound stops for a moment." || return 0
+    step "Restart ${units[*]}" as_user systemctl --user restart "${units[@]}" || return 1
+    sleep 2
+    # Which of these exists depends on the sound system.
+    as_user wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 > /dev/null 2>&1
+    as_user amixer -q sset Master unmute > /dev/null 2>&1
+    echo "Try playing something. If it is still silent, check the volume and the chosen output in the sound settings."
+}
+
+apt_lock_holders() { # prints the process IDs that hold an APT or dpkg lock
+    lslocks -n -u -o PID,PATH 2>/dev/null |
+        awk '$NF ~ /^\/var\/(lib\/dpkg\/lock|lib\/apt\/lists\/lock|cache\/apt\/archives\/lock)/ { print $1 }' | sort -u
+}
+
+wait_for_apt_lock() {
+    local i
+    for i in {1..60}; do
+        [ -z "$(apt_lock_holders)" ] && return 0
+        sleep 5
+    done
+    echo "still in use after 5 minutes. Restart the computer, then run --repair"
+    return 1
+}
+
+fix_apt_lock() {
+    local pid names=""
+    for pid in $(apt_lock_holders); do
+        names+="$(cat "$ROOT/proc/$pid/comm" 2>/dev/null || echo unknown) (process $pid) "
+    done
+    if [ -n "$names" ]; then
+        attention "APT is in use by: $names"
+        echo
+        # Stopping an install halfway or deleting the lock can break packages.
+        echo "It is most likely installing updates. Stopping it could break packages."
+        offer "Wait up to 5 minutes for it to finish?" || return 0
+        step "Wait for APT" wait_for_apt_lock || return 1
+    else
+        good "No program is holding the APT lock"
+    fi
+    if [ -n "$(dpkg --audit 2>&1)" ]; then
+        attention "An install was interrupted"
+        echo
+        offer "Finish it?" || return 0
+        step "Finish the interrupted install" dpkg --configure -a
+    fi
+}
+
+install_kali_key() {
+    local new target="$ROOT/usr/share/keyrings/kali-archive-keyring.gpg"
+    new=$(mktemp) || return 1
+    if ! curl -fsSL "$KALI_KEY_URL" -o "$new" && ! wget -qO "$new" "$KALI_KEY_URL"; then
+        echo "the key could not be downloaded"
+    elif ! command -v gpg > /dev/null; then
+        echo "gpg is needed to check the key, and it is not installed"
+    elif ! gpg --show-keys --with-colons "$new" 2>/dev/null | grep -q "^fpr:.*:$KALI_KEY:"; then
+        echo "the downloaded key is not the Kali key, so it was not used"
+    elif install -D -m 644 "$new" "$target"; then
+        rm -f "$new"
+        return 0
+    fi
+    rm -f "$new"
+    return 1
+}
+
+refresh_lists() { apt-get -o APT::Update::Error-Mode=any update; }
+
+add_kali_source() {
+    local file="$ROOT/etc/apt/sources.list.d/kali.sources"
+    if [ -e "$file" ]; then
+        cp -p "$file" "$file.backup-$(date +%Y%m%d-%H%M%S)" || return 1
+    fi
+    cat > "$file" <<SOURCE
+Types: deb
+URIs: http://http.kali.org/kali/
+Suites: kali-rolling
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/kali-archive-keyring.gpg
+SOURCE
+}
+
+fix_kali_sources() {
+    local output
+    if ! is_kali; then
+        echo "This fix is only for Kali. This computer runs another system."
+        return 1
+    fi
+    if grep -rEhqs '^[[:space:]]*(deb[[:space:]]|URIs:).*kali' "$ROOT/etc/apt/sources.list" "$ROOT/etc/apt/sources.list.d" \
+        --include=sources.list --include='*.list' --include='*.sources'; then
+        good "A Kali package source is set up"
+    else
+        attention "No Kali package source is set up, so updates cannot work"
+        echo
+        offer "Add the official Kali source?" || return 0
+        step "Add the Kali source" add_kali_source || return 1
+    fi
+    if [ "$DRY_RUN" = yes ]; then
+        note "The signing key is only tested without --dry-run, because that refreshes the package lists"
+        return 0
+    fi
+    echo "Testing the package sources..."
+    if output=$(refresh_lists 2>&1); then
+        good "The package sources work"
+        return 0
+    fi
+    if ! grep -Eq 'ED65462EC8D5E4C5|ED444FF07D8D0BF6' <<< "$output"; then
+        attention "The sources do not work, but the Kali key is not the cause: $(last_error "$output")"
+        return 1
+    fi
+    attention "The Kali signing key on this computer is missing or too old"
+    echo
+    offer "Download the current key from archive.kali.org?" || return 0
+    step "Install and check the key" install_kali_key || return 1
+    step "Refresh the package lists" refresh_lists
+}
+
+fix_menu() {
+    local choice
+    echo "What needs fixing?"
+    echo "   1) No sound"
+    echo "   2) Wrong clock"
+    echo "   3) APT says it is locked or in use"
+    echo "   4) Kali package sources or signing key"
+    echo "   Q) Quit"
+    while true; do
+        printf 'Choose a fix: '
+        read -r choice || { echo; exit 0; }
+        echo
+        case "${choice,,}" in
+            1) MODE=fix-sound; return ;;
+            2) MODE=fix-clock; return ;;
+            3) MODE=fix-apt-lock; return ;;
+            4) MODE=fix-kali-sources; return ;;
+            q) exit 0 ;;
+            *) echo "Please type 1, 2, 3, 4 or Q." ;;
+        esac
+    done
+}
+
+# Fills setup_packages with what is missing from the chosen groups.
+choose_software() {
+    local names=("${SETUP_NAMES[@]}") groups=("${SETUP_PACKAGES[@]}") i choice number ok
+    local installed package missing=()
+    if is_kali; then
+        names+=("${KALI_NAMES[@]}")
+        groups+=("${KALI_PACKAGES[@]}")
+    fi
+    echo "Software groups"
+    for i in "${!names[@]}"; do
+        printf '  %2d) %s: %s\n' $((i + 1)) "${names[$i]}" "${groups[$i]}"
+    done
+    while true; do
+        printf 'Type one or more numbers, such as 1 3, or Q to quit: '
+        read -r -a choice || { echo; exit 0; }
+        [ "${choice[0]:-}" = q ] || [ "${choice[0]:-}" = Q ] && exit 0
+        ok=yes
+        [ ${#choice[@]} -gt 0 ] || ok=no
+        for number in "${choice[@]}"; do
+            [[ $number =~ ^[1-9][0-9]?$ ]] && [ "$number" -le ${#names[@]} ] || ok=no
+        done
+        [ "$ok" = yes ] && break
+        echo "Please type numbers from the list."
+    done
+    echo
+    # shellcheck disable=SC2016
+    installed=$(dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' | awk '$1 == "ii" { print $2 }')
+    for number in "${choice[@]}"; do
+        for package in ${groups[$((number - 1))]}; do
+            grep -Fxq -- "$package" <<< "$installed" && continue
+            [[ " ${setup_packages[*]} " == *" $package "* ]] && continue
+            if [ -n "$(apt-cache show --no-all-versions "$package" 2>/dev/null)" ]; then
+                setup_packages+=("$package")
+            else
+                missing+=("$package")
+            fi
+        done
+    done
+    [ ${#missing[@]} -eq 0 ] || note "Not available on this system, so left out: ${missing[*]}"
+}
+
 menu() {
     local choice
     echo "Update and repair"
@@ -580,6 +948,11 @@ menu() {
     echo "  10) Security      accounts, SSH, firewall and open ports"
     echo "  11) Network       find problems, offer to restart the network service"
     echo "  12) Big files     list the largest files and folders"
+    echo "  13) Disk health   warn if a disk is starting to fail"
+    echo "Fix and set up"
+    echo "  14) Common fixes  sound, clock, APT lock, Kali package sources"
+    echo "  15) Startup       what slows it down, offer to turn services off"
+    echo "  16) New computer  pick groups of software to install"
     echo "   Q) Quit"
     while true; do
         printf 'Choose a mode: '
@@ -597,8 +970,12 @@ menu() {
             10) MODE=security; return ;;
             11) MODE=network; return ;;
             12) MODE=big-files; return ;;
+            13) MODE=disk-health; return ;;
+            14) MODE=fix; return ;;
+            15) MODE=startup; return ;;
+            16) MODE=setup; return ;;
             q) exit 0 ;;
-            *) echo "Please type a number from 1 to 12, or Q." ;;
+            *) echo "Please type a number from 1 to 16, or Q." ;;
         esac
     done
 }
@@ -606,7 +983,9 @@ menu() {
 MODE="" DRY_RUN=no VERBOSE=no
 while [ $# -gt 0 ]; do
     case "$1" in
-        --check|--security|--network|--big-files|--update|--full-upgrade|--old-kernels|--repair|--quick|--standard|--deep|--custom) MODE=${1#--} ;;
+        --check|--security|--network|--big-files|--disk-health|--startup|--setup|\
+        --fix|--fix-sound|--fix-clock|--fix-apt-lock|--fix-kali-sources|\
+        --update|--full-upgrade|--old-kernels|--repair|--quick|--standard|--deep|--custom) MODE=${1#--} ;;
         --dry-run) DRY_RUN=yes ;;
         --verbose) VERBOSE=yes ;;
         --tmp-days)
@@ -626,15 +1005,23 @@ echo "${BOLD}Linux Helper Script by Ghost${RESET}"
 echo
 [ -n "$MODE" ] || menu
 
+[ "$MODE" = fix ] && fix_menu
+
 status=0
 case "$MODE" in
+    disk-health) disk_health || status=1 ;;
+    startup) startup_mode; exit ;;
+    fix-sound) fix_sound; exit ;;
+    fix-clock) fix_clock; exit ;;
+    fix-apt-lock) fix_apt_lock; exit ;;
+    fix-kali-sources) fix_kali_sources; exit ;;
     big-files) big_files; exit 0 ;;
     check) check_up ;;
     security) security_check ;;
     network) network_mode || status=1 ;;
 esac
 case "$MODE" in
-    check|security|network)
+    check|security|network|disk-health)
         echo
         echo "$good_count OK, $attention_count need attention."
         exit "$status" ;;
@@ -645,6 +1032,7 @@ case "$MODE" in
     full-upgrade) tasks=(full_upgrade) ;;
     old-kernels) tasks=(old_kernels) ;;
     repair) tasks=(repair) ;;
+    setup) tasks=(setup) ;;
     quick) tasks=("${QUICK[@]}") ;;
     standard) tasks=("${STANDARD[@]}") ;;
     *) tasks=("${DEEP[@]}") ;;
@@ -655,13 +1043,14 @@ question="Permanently delete the items above?"
 case "$MODE" in
     update|full-upgrade) empty="Nothing to do. The system is up to date." question="Install the changes above?" ;;
     custom) question="Permanently delete the items you chose?" ;;
+    setup) empty="Nothing left to install from your choice." question="Install the software above?" ;;
     repair) empty="Nothing to do. No broken packages." question="Repair the packages above?" ;;
     old-kernels) empty="Nothing to do. No old kernels to remove." question="Remove the kernels above?" ;;
 esac
 
 exec 3>&1
 selected=() results=() total=0 passed=0 failed=0 freed=0
-if [ "$MODE" = update ] || [ "$MODE" = full-upgrade ]; then
+if [ "$MODE" = update ] || [ "$MODE" = full-upgrade ] || [ "$MODE" = setup ]; then
     if [ "$DRY_RUN" = yes ]; then
         echo "Dry run: using the package lists from the last refresh."
     else
@@ -677,6 +1066,8 @@ if [ "$MODE" = update ] || [ "$MODE" = full-upgrade ]; then
         fi
     fi
 fi
+setup_packages=()
+[ "$MODE" = setup ] && choose_software
 echo "Checking..."
 echo
 for task in "${tasks[@]}"; do
