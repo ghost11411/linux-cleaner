@@ -1,12 +1,13 @@
 #!/bin/bash
-# linux-helper-script: updates, repairs, cleans, checks and sets up Kali, Debian and Ubuntu.
+# linux-helper-script: updates, repairs, cleans, checks and sets up systems based on
+# Debian (Kali, Ubuntu), Fedora and Arch.
 # Shows what would change, asks Y or N, then reports what passed and what failed.
 
 set -u
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
 # Optional folder to treat as "/", for example a mounted disk image.
-# The apt, dpkg and journal commands do not use it.
+# The package and journal commands do not use it.
 ROOT=${HELPER_ROOT:-}
 LOG_DAYS=7
 TMP_DAYS=7
@@ -34,6 +35,8 @@ declare -A OPTIONAL_SERVICE=(
     [mysql]="database"
     [postgresql]="database"
     [docker]="containers"
+    [httpd]="web server"
+    [smb]="shares files with Windows computers"
     [smbd]="shares files with Windows computers"
 )
 
@@ -44,6 +47,16 @@ SETUP_PACKAGES=(
     "git curl wget unzip 7zip htop tmux tree"
     "vlc gimp libreoffice"
     "build-essential python3-pip python3-venv pipx"
+)
+SETUP_PACKAGES_DNF=(
+    "git curl wget unzip p7zip htop tmux tree"
+    "vlc gimp libreoffice"
+    "gcc gcc-c++ make python3-pip pipx"
+)
+SETUP_PACKAGES_PACMAN=(
+    "git curl wget unzip 7zip htop tmux tree"
+    "vlc gimp libreoffice-fresh"
+    "base-devel python-pip python-pipx"
 )
 KALI_NAMES=("Kali: web testing" "Kali: Wi-Fi testing" "Kali: password testing"
     "Kali: forensics" "Kali: information gathering" "Kali: large set of tools (many GB)")
@@ -92,11 +105,11 @@ Modes (with no mode, a menu is shown):
   --big-files     list the largest files and folders
   --disk-health   warn if a disk is starting to fail
   --startup       show what slows down startup, and offer to turn services off
-  --fix           common fixes: sound, clock, APT lock, Kali package sources
+  --fix           common fixes: sound, clock, package lock, Kali package sources
                   (or go straight to one: --fix-sound, --fix-clock,
-                  --fix-apt-lock, --fix-kali-sources)
+                  --fix-package-lock, --fix-kali-sources)
   --setup         new computer: pick groups of software to install
-  --quick         trash, thumbnails, APT cache, old temporary files
+  --quick         trash, thumbnails, package cache, old temporary files
   --standard      quick, plus unused packages and leftover package config
   --deep          standard, plus old kernels, old journal entries, rotated logs,
                   crash reports
@@ -132,7 +145,7 @@ human() { numfmt --to=iec --suffix=B "$1"; }
 
 last_error() { # output of a failed command
     local line
-    line=$(grep '^E: ' <<< "$1" | tail -n 1)
+    line=$(grep -E '^(E|[Ee]rror): ' <<< "$1" | tail -n 1)
     [ -n "$line" ] || line=$(grep -v '^[[:space:]]*$' <<< "$1" | tail -n 1)
     echo "${line:-no reason was given}"
 }
@@ -162,8 +175,8 @@ find_files() { # task, find action...
             mapfile -d '' -t dirs < <(in_homes .cache/thumbnails)
             filter=(-type f) ;;
         apt_cache)
-            dirs=("$ROOT/var/cache/apt/archives")
-            filter=(-type f -name '*.deb') ;;
+            dirs=("$ROOT/var/cache/apt/archives" "$ROOT/var/cache/dnf" "$ROOT/var/cache/libdnf5")
+            filter=(-type f '(' -name '*.deb' -o -name '*.rpm' ')') ;;
         tmp)
             dirs=("$ROOT/tmp" "$ROOT/var/tmp")
             # The changed time also has to be old: a file copied in today can
@@ -190,8 +203,88 @@ find_files() { # task, find action...
     find "${existing[@]}" -ignore_readdir_race -mindepth 1 -xdev "${filter[@]}" "$@"
 }
 
+# --- package tools: APT (Debian family), DNF (Fedora family), pacman (Arch family) ---
+
+# Sets PKG to apt, dnf or pacman, or stops if this system is not supported.
+detect_system() {
+    local ids
+    ids=" $(sed -nE 's/^ID(_LIKE)?=//p' "$ROOT/etc/os-release" 2>/dev/null | tr -d "\"'" | paste -sd ' ') "
+    if [ -e "$ROOT/run/ostree-booted" ] || [[ $ids == *" steamos "* ]]; then
+        die 1 "this system updates itself as one image, so this script does not support it."
+    elif [ -e "$ROOT/etc/debian_version" ]; then
+        PKG=apt PKG_NAME=APT
+    elif [[ $ids == *" fedora "* || $ids == *" rhel "* ]] && command -v dnf > /dev/null; then
+        PKG=dnf PKG_NAME=DNF
+        LABEL[apt_cache]="DNF package cache"
+    elif [[ $ids == *" arch "* ]] && command -v pacman > /dev/null; then
+        PKG=pacman PKG_NAME=pacman
+        LABEL[apt_cache]="Old packages in the pacman cache"
+    else
+        die 1 "this supports systems based on Debian, Fedora and Arch, such as Kali, Ubuntu, Rocky Linux and Manjaro."
+    fi
+}
+
+# Arch must never refresh its package lists without also upgrading, because
+# later installs could then break. So updates are looked up in a separate copy
+# of the lists, the same way Arch's own checkupdates tool does it.
+SYNC_DB=""
+prepare_sync_db() {
+    local db
+    [ "$PKG" = pacman ] && [ -z "$SYNC_DB" ] || return 0
+    SYNC_DB=$(mktemp -d) || die 1 "could not make a temporary folder."
+    trap 'rm -rf "$SYNC_DB"' EXIT
+    # pacman downloads as its own user, which has to be able to reach the folder.
+    chmod 755 "$SYNC_DB"
+    db=$(pacman-conf DBPath 2>/dev/null) || db=/var/lib/pacman
+    ln -s "${db%/}/local" "$SYNC_DB/local"
+}
+
+refresh_lists() {
+    case "$PKG" in
+        apt) apt-get -o APT::Update::Error-Mode=any update ;;
+        dnf) dnf makecache --refresh ;;
+        pacman) pacman -Sy --dbpath "$SYNC_DB" --logfile /dev/null ;;
+    esac
+}
+
+installed_names() {
+    case "$PKG" in
+        # shellcheck disable=SC2016  # dpkg-query fills these in, not bash
+        apt) dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' | awk '$1 == "ii" { print $2 }' ;;
+        dnf) rpm -qa --qf '%{NAME}\n' ;;
+        pacman) pacman -Qq ;;
+    esac
+}
+
+is_available() {
+    case "$PKG" in
+        apt) [ -n "$(apt-cache show --no-all-versions "$1" 2>/dev/null)" ] ;;
+        dnf) [ -n "$(dnf -q repoquery --whatprovides "$1" 2>/dev/null)" ] ;;
+        pacman) pacman -Si --dbpath "$SYNC_DB" "$1" > /dev/null 2>&1 ;;
+    esac
+}
+
+install_packages() {
+    case "$PKG" in
+        apt) apt-get -y install "$@" ;;
+        dnf) dnf -y install "$@" ;;
+        pacman) pacman -S --noconfirm --needed "$@" ;;
+    esac
+}
+
+# Prints what is wrong with the installed packages, if anything.
+package_problems() {
+    local out
+    case "$PKG" in
+        apt) dpkg --audit 2>&1 ;;
+        # DNF can print harmless notes, so only a failed check counts.
+        dnf) out=$(dnf -q check 2>&1) || echo "$out" ;;
+        pacman) pacman -Dk 2>&1 | grep '^error' ;;
+    esac
+}
+
 leftover_configs() {
-    # shellcheck disable=SC2016  # dpkg-query fills these in, not bash
+    # shellcheck disable=SC2016
     dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' | awk '$1 == "rc" { print $2 }'
 }
 
@@ -204,12 +297,69 @@ planned_changes() {
          $1 == "Inst" && $3 !~ /^\[/ { new = $3; sub(/^\(/, "", new); print "install  " $2 " " new }' <<< "$1"
 }
 
-# Prints the release of every installed kernel, oldest first.
+# Asks DNF for its plan without running it, and prints it as a list with
+# removals first. Prints the reason and fails if there is no readable plan.
+dnf_plan() {
+    local out list
+    out=$(dnf --assumeno "$@" 2>&1)
+    if ! grep -q '^Transaction Summary' <<< "$out"; then
+        # DNF ends with an error code after "no", so the text decides.
+        grep -q 'Nothing to do' <<< "$out" && return 0
+        last_error "$out"
+        return 1
+    fi
+    list=$(awk '
+        /^Transaction Summary/ { exit }
+        /^[^ ]/ {
+            kind = ""; part = ""
+            if (/^(Installing|Upgrading|Downgrading|Reinstalling|Removing).*:$/ && !/(groups|environment|module (profiles|streams))/) {
+                kind = "install "
+                if (/^Removing/) kind = "REMOVE  "
+                if (/^(Upgrading|Downgrading|Reinstalling)/) kind = "update  "
+            }
+            next
+        }
+        kind == "" || NF == 0 || $1 == "replacing" { next }
+        # A long name can stand on its own line, with the rest on the next one.
+        part != "" { $0 = part " " $0; part = "" }
+        NF == 1 { part = $1; next }
+        { print kind " " $1 " " $3 }' <<< "$out")
+    if [ -z "$list" ]; then
+        echo "could not read the plan from DNF"
+        return 1
+    fi
+    grep '^REMOVE' <<< "$list"
+    grep -v '^REMOVE' <<< "$list"
+    return 0
+}
+
+# The same for an Arch upgrade, together with any new packages given.
+pacman_plan() {
+    local updates plan
+    updates=$(pacman -Qu --dbpath "$SYNC_DB" 2>/dev/null | awk '$3 == "->" && !/\[/ { print $1 " " $2 " -> " $4 }')
+    if ! plan=$(pacman -Su --dbpath "$SYNC_DB" --noconfirm --print --print-format '%n %v' "$@" 2>&1); then
+        last_error "$plan"
+        return 1
+    fi
+    sed -nE 's/^:: Replace ([^ ]+) with .*/REMOVE   \1/p' <<< "$plan"
+    [ -n "$updates" ] && sed 's/^/update   /' <<< "$updates"
+    awk 'NR == FNR { known[$1] = 1; next } NF == 2 && $1 !~ /^(::|error:|warning:)$/ && !($1 in known) { print "install  " $1 " " $2 }' \
+        <(echo "$updates") <(echo "$plan")
+}
+
+# Prints the release of every installed kernel, oldest first. Arch only ever has
+# one version of each kernel, so there it prints nothing.
 kernel_releases() {
-    # shellcheck disable=SC2016
-    dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' |
-        awk '($1 == "ii" || $1 == "hi") && $2 ~ /^linux-image-(unsigned-)?[0-9]/ && $2 !~ /-(dbg|unsigned)$/ {
-            sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }' | sort -uV
+    case "$PKG" in
+        apt)
+            # shellcheck disable=SC2016
+            dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' |
+                awk '($1 == "ii" || $1 == "hi") && $2 ~ /^linux-image-(unsigned-)?[0-9]/ && $2 !~ /-(dbg|unsigned)$/ {
+                    sub(/^linux-image-(unsigned-)?/, "", $2); print $2 }' | sort -uV ;;
+        dnf)
+            rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n' |
+                awk '$1 == "kernel-core" { print $2 }' | sort -uV ;;
+    esac
 }
 
 # Lists the packages of kernels that can go. Always keeps the running kernel and
@@ -220,24 +370,60 @@ old_kernel_packages() {
     releases=$(set -o pipefail; kernel_releases) || { echo "could not read the package list"; return 1; }
     [ -n "$releases" ] || return 0
     if ! grep -Fxq -- "$running" <<< "$releases"; then
-        echo "the running kernel $running was not installed by APT, so it is not safe to choose"
+        echo "the running kernel $running was not installed by $PKG_NAME, so it is not safe to choose"
         return 1
     fi
     keep=$(tail -n 1 <<< "$releases")
     [ "$keep" = "$running" ] && keep=$(tail -n 2 <<< "$releases")
-    # shellcheck disable=SC2016
-    installed=$(dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' | awk '$1 == "ii" { print $2 }')
+    if [ "$PKG" = dnf ]; then
+        installed=$(rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' | sed 's/ /-/')
+    else
+        installed=$(installed_names)
+    fi
     while read -r release; do
         grep -Fxq -- "$release" <<< "$keep"$'\n'"$running" && continue
-        for kind in image image-unsigned headers modules modules-extra; do
-            grep -Fx -- "linux-$kind-$release" <<< "$installed"
-        done
+        if [ "$PKG" = dnf ]; then
+            for kind in kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra kernel-devel; do
+                grep -Fx -- "$kind-$release" <<< "$installed"
+            done
+        else
+            for kind in image image-unsigned headers modules modules-extra; do
+                grep -Fx -- "linux-$kind-$release" <<< "$installed"
+            done
+        fi
     done <<< "$releases"
     return 0
 }
 
+# Without this setting DNF would also remove packages only the kernel needed.
+remove_kernels() {
+    case "$PKG" in
+        apt) apt-get -y purge "$@" ;;
+        dnf) dnf -y --setopt=clean_requirements_on_remove=False remove "$@" ;;
+    esac
+}
+
+# Prints what removing these kernel packages would remove besides them.
+kernel_extras() {
+    local plan names
+    if [ "$PKG" = apt ]; then
+        plan=$(apt-get -s purge "$@" 2>&1) || { last_error "$plan"; return 1; }
+        awk '$1 == "Remv" || $1 == "Purg" { sub(/:.*/, "", $2); print $2 }' <<< "$plan" |
+            sort -u | grep -vFx -- "$(printf '%s\n' "$@")" | paste -sd ' '
+        return 0
+    fi
+    plan=$(dnf_plan --setopt=clean_requirements_on_remove=False remove "$@") || { echo "$plan"; return 1; }
+    names=$(printf '%s\n' "$@" | sed -E 's/-[^-]+-[^-]+$//')
+    # DNF can shorten versions in its plan, so names and the number are compared.
+    awk '{ print $2 }' <<< "$plan" | grep -vFx -- "$names" | paste -sd ' '
+    if [ "$(wc -l <<< "$plan")" -ne $# ]; then
+        echo "a different number of packages than expected"
+    fi
+    return 0
+}
+
 scan_old_kernels() {
-    local list plan extra packages kb
+    local list extra packages kb
     if ! list=$(old_kernel_packages 2>/dev/null); then
         SCAN_ERROR[old_kernels]=$list
         return
@@ -246,67 +432,133 @@ scan_old_kernels() {
     [ -n "${ITEMS[packages]:-}" ] && list=$(grep -vFx -- "${ITEMS[packages]}" <<< "$list")
     [ -n "$list" ] || return
     mapfile -t packages <<< "$list"
-    if ! plan=$(apt-get -s purge "${packages[@]}" 2>&1); then
-        SCAN_ERROR[old_kernels]=$(tail -n 1 <<< "$plan")
+    if ! extra=$(kernel_extras "${packages[@]}"); then
+        SCAN_ERROR[old_kernels]=$extra
         return
     fi
-    extra=$(awk '$1 == "Remv" || $1 == "Purg" { sub(/:.*/, "", $2); print $2 }' <<< "$plan" |
-        sort -u | grep -vFx -- "$list" | paste -sd ' ')
     if [ -n "$extra" ]; then
-        SCAN_ERROR[old_kernels]="this would also remove: $extra"
+        SCAN_ERROR[old_kernels]="this would also remove: $(paste -sd ' ' <<< "$extra")"
         return
     fi
     ITEMS[old_kernels]=$list
+    [ "$PKG" = apt ] || return
     # shellcheck disable=SC2016
     kb=$(dpkg-query -W -f='${Installed-Size}\n' "${packages[@]}" 2>/dev/null |
         awk '{ s += $1 } END { printf "%.0f", s }')
     SIZE[old_kernels]=$((kb * 1024))
 }
 
-scan_upgrade() { # task, apt-get arguments...
-    local task=$1 plan
-    shift
-    if ! plan=$(apt-get -s "$@" 2>&1); then
-        SCAN_ERROR[$task]=$(tail -n 1 <<< "$plan")
-        return
-    fi
-    ITEMS[$task]=$(planned_changes "$plan")
-    NOTE[$task]=$(grep -E '^[0-9]+ upgraded, ' <<< "$plan")
+scan_upgrade() { # task: upgrade, full_upgrade, setup or repair
+    local task=$1 plan problems="" args=()
     if [ "$task" = repair ]; then
-        NOTE[$task]=""
-        plan=$(dpkg --audit 2>&1)
-        [ -n "$plan" ] && ITEMS[$task]=$(printf '%s\n' "${ITEMS[$task]}" "$plan" | grep -v '^[[:space:]]*$')
+        problems=$(package_problems | grep -v '^[[:space:]]*$')
+        # APT can also tell from its own plan that something is broken.
+        [ -n "$problems" ] || [ "$PKG" = apt ] || return
     fi
+    [ "$task" = setup ] && [ ${#setup_packages[@]} -eq 0 ] && return
+    case "$PKG" in
+        apt)
+            case "$task" in
+                upgrade) args=(upgrade --with-new-pkgs) ;;
+                full_upgrade) args=(full-upgrade) ;;
+                setup) args=(install "${setup_packages[@]}") ;;
+                repair) args=(--fix-broken install) ;;
+            esac
+            if ! plan=$(apt-get -s "${args[@]}" 2>&1); then
+                SCAN_ERROR[$task]=$(last_error "$plan")
+                return
+            fi
+            [ "$task" = repair ] || NOTE[$task]=$(grep -E '^[0-9]+ upgraded, ' <<< "$plan")
+            plan=$(planned_changes "$plan") ;;
+        dnf)
+            case "$task" in
+                upgrade) args=(upgrade) ;;
+                full_upgrade) args=(upgrade --allowerasing) ;;
+                setup) args=(install "${setup_packages[@]}") ;;
+                repair) args=(distro-sync) ;;
+            esac
+            plan=$(dnf_plan "${args[@]}") || { SCAN_ERROR[$task]=$plan; return; } ;;
+        pacman)
+            args=()
+            if [ "$task" = setup ]; then
+                args=(--needed "${setup_packages[@]}")
+                NOTE[$task]="Arch installs new software together with all updates."
+            elif [ "$task" = repair ]; then
+                NOTE[$task]="Arch repairs this together with all updates."
+                plan=$(refresh_lists 2>&1) || { SCAN_ERROR[$task]=$(last_error "$plan"); return; }
+            fi
+            plan=$(pacman_plan "${args[@]}") || { SCAN_ERROR[$task]=$plan; return; } ;;
+    esac
+    ITEMS[$task]=$(printf '%s\n' "$plan" "$problems" | grep -v '^[[:space:]]*$')
 }
 
 needs_restart() {
     local releases
     [ -e "$ROOT/var/run/reboot-required" ] && return 0
+    if [ "$PKG" = pacman ]; then
+        # An upgrade replaces the files of the running kernel.
+        [ ! -d "$ROOT/usr/lib/modules/$(uname -r)" ] && [ -n "$(ls "$ROOT/usr/lib/modules" 2>/dev/null)" ]
+        return
+    fi
     releases=$(kernel_releases 2>/dev/null)
     grep -Fxq -- "$(uname -r)" <<< "$releases" && [ "$(tail -n 1 <<< "$releases")" != "$(uname -r)" ]
 }
 
-# Fills COUNT, SIZE and ITEMS for a task, or SCAN_ERROR if it cannot be checked.
-scan() {
-    local task=$1 out kb
-    COUNT[$task]=0 SIZE[$task]=0 ITEMS[$task]=""
-    case "$task" in
-        packages)
+scan_unused_packages() {
+    local out orphans kb
+    case "$PKG" in
+        apt)
             if ! out=$(apt-get -s autoremove 2>&1); then
-                SCAN_ERROR[$task]=$(tail -n 1 <<< "$out")
+                SCAN_ERROR[packages]=$(last_error "$out")
                 return
             fi
-            ITEMS[$task]=$(awk '$1 == "Remv" { print $2 }' <<< "$out")
-            if [ -n "${ITEMS[$task]}" ]; then
-                # shellcheck disable=SC2016,SC2086  # one argument per package
-                kb=$(dpkg-query -W -f='${Installed-Size}\n' ${ITEMS[$task]} 2>/dev/null |
-                    awk '{ s += $1 } END { printf "%.0f", s }')
-                SIZE[$task]=$((kb * 1024))
-            fi ;;
-        upgrade) scan_upgrade "$task" upgrade --with-new-pkgs ;;
-        full_upgrade) scan_upgrade "$task" full-upgrade ;;
-        repair) scan_upgrade "$task" --fix-broken install ;;
-        setup) scan_upgrade "$task" install "${setup_packages[@]}" ;;
+            ITEMS[packages]=$(awk '$1 == "Remv" { print $2 }' <<< "$out")
+            [ -n "${ITEMS[packages]}" ] || return
+            # shellcheck disable=SC2016,SC2086  # one argument per package
+            kb=$(dpkg-query -W -f='${Installed-Size}\n' ${ITEMS[packages]} 2>/dev/null |
+                awk '{ s += $1 } END { printf "%.0f", s }')
+            SIZE[packages]=$((kb * 1024)) ;;
+        dnf)
+            out=$(dnf_plan autoremove) || { SCAN_ERROR[packages]=$out; return; }
+            ITEMS[packages]=$(awk '{ print $2 }' <<< "$out") ;;
+        pacman)
+            orphans=$(pacman -Qdtq 2>/dev/null)
+            [ -n "$orphans" ] || return
+            # shellcheck disable=SC2086
+            if ! out=$(pacman -Rns --print --print-format '%n' $orphans 2>&1); then
+                SCAN_ERROR[packages]=$(last_error "$out")
+                return
+            fi
+            ITEMS[packages]=$out ;;
+    esac
+}
+
+# Arch keeps every package it ever downloaded. The installed versions stay, so
+# they can be reinstalled without internet.
+scan_pacman_cache() {
+    local installed file name list=()
+    if ! installed=$(set -o pipefail; pacman -Q 2>/dev/null | awk '{ print $1 "-" $2 }') || [ -z "$installed" ]; then
+        SCAN_ERROR[apt_cache]="could not read the package list"
+        return
+    fi
+    for file in "$ROOT"/var/cache/pacman/pkg/*.pkg.tar.*; do
+        [ -f "$file" ] || continue
+        name=${file##*/}
+        name=${name%%.pkg.tar.*}
+        grep -Fxq -- "${name%-*}" <<< "$installed" || list+=("$file")
+    done
+    [ ${#list[@]} -gt 0 ] || return
+    ITEMS[apt_cache]=$(printf '%s\n' "${list[@]}")
+    SIZE[apt_cache]=$(stat -c %s -- "${list[@]}" | awk '{ s += $1 } END { printf "%.0f", s }')
+}
+
+# Fills COUNT, SIZE and ITEMS for a task, or SCAN_ERROR if it cannot be checked.
+scan() {
+    local task=$1 out
+    COUNT[$task]=0 SIZE[$task]=0 ITEMS[$task]=""
+    case "$task" in
+        packages) scan_unused_packages ;;
+        upgrade|full_upgrade|repair|setup) scan_upgrade "$task" ;;
         old_kernels) scan_old_kernels ;;
         old_configs)
             if ! out=$(set -o pipefail; leftover_configs 2>&1); then
@@ -315,11 +567,54 @@ scan() {
             fi
             ITEMS[$task]=$out ;;
         *)
-            out=$(find_files "$task" -printf '%s\t%p\n' 2>/dev/null | tr '\001-\010\013-\037\177' '?')
-            SIZE[$task]=$(awk -F '\t' '{ s += $1 } END { printf "%.0f", s }' <<< "$out")
-            ITEMS[$task]=$(cut -f 2- <<< "$out") ;;
+            if [ "$task" = apt_cache ] && [ "$PKG" = pacman ]; then
+                scan_pacman_cache
+            else
+                out=$(find_files "$task" -printf '%s\t%p\n' 2>/dev/null | tr '\001-\010\013-\037\177' '?')
+                SIZE[$task]=$(awk -F '\t' '{ s += $1 } END { printf "%.0f", s }' <<< "$out")
+                ITEMS[$task]=$(cut -f 2- <<< "$out")
+            fi ;;
     esac
     [ -n "${ITEMS[$task]}" ] && COUNT[$task]=$(wc -l <<< "${ITEMS[$task]}")
+}
+
+# Runs the package part of a task.
+change_packages() {
+    local list missing
+    mapfile -t list <<< "${ITEMS[$1]}"
+    case "$PKG:$1" in
+        apt:upgrade) apt-get -y "${KEEP_CONFIG[@]}" upgrade --with-new-pkgs ;;
+        apt:full_upgrade) apt-get -y "${KEEP_CONFIG[@]}" full-upgrade ;;
+        apt:setup) apt-get -y "${KEEP_CONFIG[@]}" install "${setup_packages[@]}" ;;
+        apt:repair) dpkg --configure -a && apt-get -y --fix-broken install ;;
+        apt:apt_cache) apt-get clean ;;
+        apt:packages) apt-get -y autoremove ;;
+        apt:old_configs) dpkg --purge "${list[@]}" ;;
+        dnf:upgrade) dnf -y upgrade ;;
+        dnf:full_upgrade) dnf -y upgrade --allowerasing ;;
+        dnf:setup) dnf -y install "${setup_packages[@]}" ;;
+        dnf:repair) dnf -y distro-sync && still_broken ;;
+        dnf:apt_cache) dnf clean packages ;;
+        dnf:packages) dnf -y autoremove ;;
+        pacman:upgrade|pacman:full_upgrade) pacman -Syu --noconfirm ;;
+        pacman:setup) pacman -Syu --noconfirm --needed "${setup_packages[@]}" ;;
+        pacman:repair)
+            mapfile -t missing < <(package_problems | sed -nE "s/.*missing '([^'<>=]+).*/\1/p" | sort -u)
+            pacman -Syu --noconfirm || return 1
+            [ ${#missing[@]} -eq 0 ] || pacman -S --noconfirm --needed --asdeps "${missing[@]}" || return 1
+            still_broken ;;
+        pacman:apt_cache) rm -f -- "${list[@]}" ;;
+        pacman:packages) pacman -Rns --noconfirm "${list[@]}" ;;
+        *:old_kernels) remove_kernels "${list[@]}" ;;
+    esac
+}
+
+still_broken() { # after a repair; fails and says why if problems remain
+    local problems
+    problems=$(package_problems)
+    [ -z "$problems" ] && return 0
+    echo "some problems remain: $(tail -n 1 <<< "$problems")"
+    return 1
 }
 
 amount() { # "3 item(s)", with the size when it is known
@@ -344,22 +639,10 @@ show() {
 }
 
 run_task() {
-    local packages
     case "$1" in
-        upgrade) apt-get -y "${KEEP_CONFIG[@]}" upgrade --with-new-pkgs ;;
-        full_upgrade) apt-get -y "${KEEP_CONFIG[@]}" full-upgrade ;;
-        setup) apt-get -y "${KEEP_CONFIG[@]}" install "${setup_packages[@]}" ;;
-        repair) dpkg --configure -a && apt-get -y --fix-broken install ;;
-        old_kernels)
-            mapfile -t packages <<< "${ITEMS[$1]}"
-            apt-get -y purge "${packages[@]}" ;;
-        apt_cache) apt-get clean ;;
-        packages) apt-get -y autoremove ;;
-        old_configs)
-            mapfile -t packages <<< "${ITEMS[$1]}"
-            dpkg --purge "${packages[@]}" ;;
         journal) journalctl --vacuum-time="${LOG_DAYS}d" ;;
-        *) find_files "$1" -delete ;;
+        trash|thumbnails|tmp|old_logs|crash) find_files "$1" -delete ;;
+        *) change_packages "$1" ;;
     esac
 }
 
@@ -409,18 +692,22 @@ check_up() {
         good "Memory: $((free * 100 / total))% free"
     fi
 
-    if line=$(apt-get -s full-upgrade 2>&1); then
-        updates=$(grep -c '^Inst ' <<< "$line")
-        if [ "$updates" -gt 0 ]; then
+    updates=0
+    if [ "$PKG" = pacman ] && ! line=$(refresh_lists 2>&1); then
+        attention "Updates could not be checked: $(last_error "$line")"
+    else
+        scan full_upgrade
+        updates=$(grep -Ec '^(update|install) ' <<< "${ITEMS[full_upgrade]}")
+        if [ -n "${SCAN_ERROR[full_upgrade]:-}" ]; then
+            attention "$PKG_NAME reports a problem: ${SCAN_ERROR[full_upgrade]}"
+        elif [ "$updates" -gt 0 ]; then
             attention "$updates update(s) waiting. Install them with --update or --full-upgrade"
         else
             good "No updates waiting, as of the last package list refresh"
         fi
-    else
-        attention "APT reports a problem: $(last_error "$line")"
     fi
 
-    if [ -n "$(dpkg --audit 2>&1)" ]; then
+    if [ -n "$(package_problems)" ]; then
         attention "Some packages are broken or half installed. Fix them with --repair"
     else
         good "No broken packages"
@@ -454,7 +741,7 @@ has_firewall() {
 }
 
 security_check() {
-    local names settings ports
+    local names settings ports hint
     names=$(awk -F: '$3 == 0 && $1 != "root" { print $1 }' "$ROOT/etc/passwd" | paste -sd ' ')
     if [ -n "$names" ]; then
         attention "Accounts with full admin rights besides root: $names"
@@ -490,7 +777,12 @@ security_check() {
     if has_firewall; then
         good "Firewall rules are active"
     else
-        attention "No firewall rules found. To turn one on: apt install ufw, then ufw enable (over SSH, run ufw allow ssh first)"
+        case "$PKG" in
+            apt) hint="apt install ufw, then ufw enable (over SSH, run ufw allow ssh first)" ;;
+            dnf) hint="dnf install firewalld, then systemctl enable --now firewalld" ;;
+            pacman) hint="pacman -Syu ufw, then ufw enable and systemctl enable --now ufw (over SSH, run ufw allow ssh first)" ;;
+        esac
+        attention "No firewall rules found. To turn one on: $hint"
     fi
 
     if ! ports=$(ss -H -tulnp 2>/dev/null); then
@@ -636,7 +928,7 @@ disk_health() {
     if ! command -v smartctl > /dev/null; then
         echo "This needs the small tool smartmontools, which is not installed."
         offer "Install smartmontools?" || return 0
-        step "Install smartmontools" apt-get -y install smartmontools || return 1
+        step "Install smartmontools" install_packages smartmontools || return 1
         command -v smartctl > /dev/null || { echo "smartctl is still missing."; return 1; }
         echo
     fi
@@ -712,6 +1004,7 @@ wait_for_clock() {
 }
 
 fix_clock() {
+    local service
     note "Time now: $(date '+%Y-%m-%d %H:%M'), time zone $(timedatectl show -p Timezone --value 2>/dev/null)"
     note "Wrong time zone? List them with: timedatectl list-timezones. Then: sudo timedatectl set-timezone NAME"
     if clock_synced; then
@@ -721,8 +1014,13 @@ fix_clock() {
     attention "The clock is not set from the internet"
     echo
     if [ "$(timedatectl show -p CanNTP --value 2>/dev/null)" = no ]; then
-        offer "Install systemd-timesyncd and set the clock from the internet?" || return 0
-        step "Install systemd-timesyncd" apt-get -y install systemd-timesyncd || return 1
+        case "$PKG" in
+            apt) service=systemd-timesyncd ;;
+            dnf) service=chrony ;;
+            pacman) echo "No time service was found. On Arch it is part of systemd, so check that systemd-timesyncd exists."; return 1 ;;
+        esac
+        offer "Install $service and set the clock from the internet?" || return 0
+        step "Install $service" install_packages "$service" || return 1
     else
         offer "Set the clock from the internet?" || return 0
     fi
@@ -748,7 +1046,12 @@ fix_sound() {
         as_user systemctl --user cat "$unit" > /dev/null 2>&1 && units+=("$unit")
     done
     if [ ${#units[@]} -eq 0 ]; then
-        attention "No sound service found. Install one with: sudo apt install pipewire-audio"
+        case "$PKG" in
+            apt) unit="apt install pipewire-audio" ;;
+            dnf) unit="dnf install pipewire-pulseaudio wireplumber" ;;
+            pacman) unit="pacman -Syu pipewire-pulse wireplumber" ;;
+        esac
+        attention "No sound service found. Install one with: sudo $unit"
         return 0
     fi
     echo
@@ -761,42 +1064,57 @@ fix_sound() {
     echo "Try playing something. If it is still silent, check the volume and the chosen output in the sound settings."
 }
 
-apt_lock_holders() { # prints the process IDs that hold an APT or dpkg lock
+lock_holders() { # prints the process IDs that hold a package lock
+    if [ "$PKG" = pacman ]; then
+        # pacman keeps its lock file open while it works.
+        find "$ROOT"/proc/[0-9]*/fd -lname "$ROOT/var/lib/pacman/db.lck" 2>/dev/null |
+            sed -E 's|.*/proc/([0-9]+)/fd/.*|\1|' | sort -u
+        return
+    fi
     lslocks -n -u -o PID,PATH 2>/dev/null |
-        awk '$NF ~ /^\/var\/(lib\/dpkg\/lock|lib\/apt\/lists\/lock|cache\/apt\/archives\/lock)/ { print $1 }' | sort -u
+        awk '$NF ~ /^\/var\/(lib\/dpkg\/lock|lib\/apt\/lists\/lock|cache\/apt\/archives\/lock)/ ||
+            $NF ~ /\/rpm\/\.rpm\.lock$/ { print $1 }' | sort -u
 }
 
-wait_for_apt_lock() {
+wait_for_lock() {
     local i
     for i in {1..60}; do
-        [ -z "$(apt_lock_holders)" ] && return 0
+        [ -z "$(lock_holders)" ] && return 0
         sleep 5
     done
     echo "still in use after 5 minutes. Restart the computer, then run --repair"
     return 1
 }
 
-fix_apt_lock() {
-    local pid names=""
-    for pid in $(apt_lock_holders); do
+fix_package_lock() {
+    local pid names="" lock="$ROOT/var/lib/pacman/db.lck"
+    for pid in $(lock_holders); do
         names+="$(cat "$ROOT/proc/$pid/comm" 2>/dev/null || echo unknown) (process $pid) "
     done
     if [ -n "$names" ]; then
-        attention "APT is in use by: $names"
+        attention "$PKG_NAME is in use by: $names"
         echo
-        # Stopping an install halfway or deleting the lock can break packages.
+        # Stopping an install halfway or deleting a lock in use can break packages.
         echo "It is most likely installing updates. Stopping it could break packages."
         offer "Wait up to 5 minutes for it to finish?" || return 0
-        step "Wait for APT" wait_for_apt_lock || return 1
-    else
-        good "No program is holding the APT lock"
-    fi
-    if [ -n "$(dpkg --audit 2>&1)" ]; then
-        attention "An install was interrupted"
+        step "Wait for $PKG_NAME" wait_for_lock || return 1
+    elif [ "$PKG" = pacman ] && [ -e "$lock" ]; then
+        attention "A lock was left behind, but no program is using it"
         echo
-        offer "Finish it?" || return 0
-        step "Finish the interrupted install" dpkg --configure -a
+        offer "Remove the leftover lock?" || return 0
+        step "Remove the leftover lock" rm -- "$lock" || return 1
+    else
+        good "No program is holding the $PKG_NAME lock"
     fi
+    [ -n "$(package_problems)" ] || return 0
+    if [ "$PKG" != apt ]; then
+        attention "Some packages have problems. Fix them with --repair"
+        return 0
+    fi
+    attention "An install was interrupted"
+    echo
+    offer "Finish it?" || return 0
+    step "Finish the interrupted install" dpkg --configure -a
 }
 
 install_kali_key() {
@@ -815,8 +1133,6 @@ install_kali_key() {
     rm -f "$new"
     return 1
 }
-
-refresh_lists() { apt-get -o APT::Update::Error-Mode=any update; }
 
 add_kali_source() {
     local file="$ROOT/etc/apt/sources.list.d/kali.sources"
@@ -872,8 +1188,8 @@ fix_menu() {
     echo "What needs fixing?"
     echo "   1) No sound"
     echo "   2) Wrong clock"
-    echo "   3) APT says it is locked or in use"
-    echo "   4) Kali package sources or signing key"
+    echo "   3) Installing software says it is locked or in use"
+    is_kali && echo "   4) Kali package sources or signing key"
     echo "   Q) Quit"
     while true; do
         printf 'Choose a fix: '
@@ -882,18 +1198,23 @@ fix_menu() {
         case "${choice,,}" in
             1) MODE=fix-sound; return ;;
             2) MODE=fix-clock; return ;;
-            3) MODE=fix-apt-lock; return ;;
+            3) MODE=fix-package-lock; return ;;
             4) MODE=fix-kali-sources; return ;;
             q) exit 0 ;;
-            *) echo "Please type 1, 2, 3, 4 or Q." ;;
+            *) echo "Please type a number from the list, or Q." ;;
         esac
     done
 }
 
 # Fills setup_packages with what is missing from the chosen groups.
 choose_software() {
-    local names=("${SETUP_NAMES[@]}") groups=("${SETUP_PACKAGES[@]}") i choice number ok
+    local names=("${SETUP_NAMES[@]}") groups=() i choice number ok
     local installed package missing=()
+    case "$PKG" in
+        apt) groups=("${SETUP_PACKAGES[@]}") ;;
+        dnf) groups=("${SETUP_PACKAGES_DNF[@]}") ;;
+        pacman) groups=("${SETUP_PACKAGES_PACMAN[@]}") ;;
+    esac
     if is_kali; then
         names+=("${KALI_NAMES[@]}")
         groups+=("${KALI_PACKAGES[@]}")
@@ -915,13 +1236,12 @@ choose_software() {
         echo "Please type numbers from the list."
     done
     echo
-    # shellcheck disable=SC2016
-    installed=$(dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' | awk '$1 == "ii" { print $2 }')
+    installed=$(installed_names)
     for number in "${choice[@]}"; do
         for package in ${groups[$((number - 1))]}; do
             grep -Fxq -- "$package" <<< "$installed" && continue
             [[ " ${setup_packages[*]} " == *" $package "* ]] && continue
-            if [ -n "$(apt-cache show --no-all-versions "$package" 2>/dev/null)" ]; then
+            if is_available "$package"; then
                 setup_packages+=("$package")
             else
                 missing+=("$package")
@@ -939,7 +1259,7 @@ menu() {
     echo "   3) Old kernels   remove them, keeping the running one and a spare"
     echo "   4) Repair        finish interrupted installs, fix broken packages"
     echo "Clean"
-    echo "   5) Quick         trash, thumbnails, APT cache, old temporary files"
+    echo "   5) Quick         trash, thumbnails, package cache, old temporary files"
     echo "   6) Standard      quick, plus unused packages and leftover config"
     echo "   7) Deep          standard, plus old kernels, logs, crash reports"
     echo "   8) Custom        choose each item yourself"
@@ -950,7 +1270,7 @@ menu() {
     echo "  12) Big files     list the largest files and folders"
     echo "  13) Disk health   warn if a disk is starting to fail"
     echo "Fix and set up"
-    echo "  14) Common fixes  sound, clock, APT lock, Kali package sources"
+    echo "  14) Common fixes  sound, clock, package lock, Kali package sources"
     echo "  15) Startup       what slows it down, offer to turn services off"
     echo "  16) New computer  pick groups of software to install"
     echo "   Q) Quit"
@@ -984,8 +1304,9 @@ MODE="" DRY_RUN=no VERBOSE=no
 while [ $# -gt 0 ]; do
     case "$1" in
         --check|--security|--network|--big-files|--disk-health|--startup|--setup|\
-        --fix|--fix-sound|--fix-clock|--fix-apt-lock|--fix-kali-sources|\
+        --fix|--fix-sound|--fix-clock|--fix-package-lock|--fix-kali-sources|\
         --update|--full-upgrade|--old-kernels|--repair|--quick|--standard|--deep|--custom) MODE=${1#--} ;;
+        --fix-apt-lock) MODE=fix-package-lock ;; # the first name of this mode
         --dry-run) DRY_RUN=yes ;;
         --verbose) VERBOSE=yes ;;
         --tmp-days)
@@ -999,7 +1320,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || die 1 "this needs root. Run: sudo bash linux-helper-script.sh"
-[ -e "$ROOT/etc/debian_version" ] || die 1 "this only supports Kali, Debian, Ubuntu and similar systems."
+detect_system
 
 echo "${BOLD}Linux Helper Script by Ghost${RESET}"
 echo
@@ -1007,13 +1328,22 @@ echo
 
 [ "$MODE" = fix ] && fix_menu
 
+case "$MODE" in
+    check|update|full-upgrade|repair|setup) prepare_sync_db ;;
+    old-kernels)
+        if [ "$PKG" = pacman ]; then
+            echo "Nothing to do. Arch replaces the old kernel with every update."
+            exit 0
+        fi ;;
+esac
+
 status=0
 case "$MODE" in
     disk-health) disk_health || status=1 ;;
     startup) startup_mode; exit ;;
     fix-sound) fix_sound; exit ;;
     fix-clock) fix_clock; exit ;;
-    fix-apt-lock) fix_apt_lock; exit ;;
+    fix-package-lock) fix_package_lock; exit ;;
     fix-kali-sources) fix_kali_sources; exit ;;
     big-files) big_files; exit 0 ;;
     check) check_up ;;
@@ -1037,6 +1367,13 @@ case "$MODE" in
     standard) tasks=("${STANDARD[@]}") ;;
     *) tasks=("${DEEP[@]}") ;;
 esac
+# Only Debian systems keep a list of leftover config, and Arch has no old kernels.
+if [ "$PKG" != apt ]; then
+    for i in "${!tasks[@]}"; do
+        [ "${tasks[$i]}" = old_configs ] && unset "tasks[$i]"
+        [ "$PKG" = pacman ] && [ "${tasks[$i]:-}" = old_kernels ] && unset "tasks[$i]"
+    done
+fi
 
 empty="Nothing to clean."
 question="Permanently delete the items above?"
@@ -1051,11 +1388,12 @@ esac
 exec 3>&1
 selected=() results=() total=0 passed=0 failed=0 freed=0
 if [ "$MODE" = update ] || [ "$MODE" = full-upgrade ] || [ "$MODE" = setup ]; then
-    if [ "$DRY_RUN" = yes ]; then
+    # On Arch this only refreshes a temporary copy, so a dry run can do it too.
+    if [ "$DRY_RUN" = yes ] && [ "$PKG" != pacman ]; then
         echo "Dry run: using the package lists from the last refresh."
     else
         echo "Refreshing the package lists..."
-        if output=$(apt-get -o APT::Update::Error-Mode=any update 2>&1); then
+        if output=$(refresh_lists 2>&1); then
             passed=$((passed + 1))
             results+=("${GREEN}PASSED${RESET}  Package lists: refreshed")
         else

@@ -1,6 +1,18 @@
 # Linux Helper Script
 
-Updates, repairs, cleans, checks and sets up Kali, Debian and Ubuntu. Before it changes anything it shows what would change and asks **Y or N**. Afterwards it lists what passed and what failed.
+Updates, repairs, cleans, checks and sets up Linux computers. Before it changes anything it shows what would change and asks **Y or N**. Afterwards it lists what passed and what failed.
+
+## Supported systems
+
+| Family | Examples |
+| --- | --- |
+| Debian (APT) | Kali, Debian, Ubuntu, Linux Mint |
+| Fedora (DNF) | Fedora, Rocky Linux, AlmaLinux |
+| Arch (pacman) | Arch, Manjaro, EndeavourOS |
+
+Systems that update as one image, such as Fedora Silverblue and SteamOS, are not supported.
+
+Fedora and Arch support is new and has only been tested with simulated package tools. Please start with `--dry-run` and open an issue if something looks wrong.
 
 ## Use
 
@@ -25,7 +37,7 @@ This opens a menu. To skip the menu, name a mode, for example `sudo bash linux-h
 
 | Mode | What it cleans |
 | --- | --- |
-| `--quick` | Every user's trash, thumbnails, APT package cache, old temporary files |
+| `--quick` | Every user's trash, thumbnails, package cache, old temporary files |
 | `--standard` | Quick, plus unused packages and config left by removed packages |
 | `--deep` | Standard, plus old kernels, journal entries older than 7 days, rotated logs, crash reports |
 | `--custom` | Asks about each item |
@@ -49,7 +61,7 @@ These only look. The network check can restart the network service and the disk 
 | `--fix` | Opens a menu with the four fixes below |
 | `--fix-sound` | Restarts your sound service and turns off mute |
 | `--fix-clock` | Sets the clock from the internet |
-| `--fix-apt-lock` | Shows which program is using APT, waits for it, and finishes interrupted installs |
+| `--fix-package-lock` | Shows which program is blocking installs, waits for it, and finishes interrupted installs |
 | `--fix-kali-sources` | Adds a missing Kali package source, or replaces an old signing key |
 | `--startup` | Shows what is slow at startup and offers to turn off services you may not need |
 | `--setup` | Installs groups of software you pick: everyday tools, media and office, programming, and Kali tool sets on Kali |
@@ -67,9 +79,10 @@ These only look. The network check can restart the network service and the disk 
 
 - Deleted files cannot be recovered. Try `--dry-run` first.
 - Old kernel removal keeps the running kernel and the newest one. If those are the same, it also keeps the one before. It stops if anything else would be removed too.
+- On Arch, `--update` and `--full-upgrade` do the same, and `--setup` and `--repair` also install all updates, because Arch does not support partial upgrades. Old kernels do not apply there.
 - Upgrades keep config files you have edited, and always list every package that would be removed.
 - After an update, the script says if a restart is needed.
-- The APT lock fix never stops a running install or deletes lock files, because that can break packages.
+- The package lock fix never stops a running install or removes a lock in use, because that can break packages.
 - The Kali key is only used if its fingerprint matches the one [published by Kali](https://www.kali.org/blog/new-kali-archive-signing-key/).
 - `--startup` only offers services from a short list, and shows how to undo each change.
 - The security check covers common mistakes. It is not a full security audit.
