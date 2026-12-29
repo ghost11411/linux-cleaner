@@ -1,5 +1,5 @@
 #!/bin/bash
-# linux-helper-script: updates, repairs and cleans Kali, Debian and Ubuntu.
+# linux-helper-script: updates, repairs, checks and cleans Kali, Debian and Ubuntu.
 # Shows what would change, asks Y or N, then reports what passed and what failed.
 
 set -u
@@ -49,6 +49,10 @@ Modes (with no mode, a menu is shown):
   --full-upgrade  same, but may also remove packages to finish the upgrade
   --old-kernels   remove old kernels, always keeping the running one and a spare
   --repair        finish interrupted installs and fix broken packages
+  --check         check-up: disk, memory, updates, services, restart needed
+  --security      accounts, SSH, firewall and open ports
+  --network       find network problems, and offer to restart the network service
+  --big-files     list the largest files and folders
   --quick         trash, thumbnails, APT cache, old temporary files
   --standard      quick, plus unused packages and leftover package config
   --deep          standard, plus old kernels, old journal entries, rotated logs,
@@ -329,19 +333,254 @@ run_and_capture() {
     esac
 }
 
+# --- checks: these only look, apart from the network restart, which asks first ---
+good_count=0 attention_count=0
+good() { good_count=$((good_count + 1)); echo "  ${GREEN}OK${RESET}         $1"; }
+attention() { attention_count=$((attention_count + 1)); echo "  ${YELLOW}ATTENTION${RESET}  $1"; }
+note() { echo "  NOTE       $1"; }
+
+check_up() {
+    local line use mount total free updates failed
+    note "System: $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ROOT/etc/os-release" 2>/dev/null), kernel $(uname -r), $(uptime -p 2>/dev/null)"
+
+    while IFS=$'\t' read -r use mount; do
+        if [ "$use" -ge 90 ]; then
+            attention "Disk $mount is $use% full. --big-files shows what takes the space"
+        else
+            good "Disk $mount is $use% full"
+        fi
+    done < <(df -P -x tmpfs -x devtmpfs -x squashfs -x efivarfs 2>/dev/null | awk 'NR > 1 {
+        use = $5; sub(/%/, "", use)
+        mount = $6; for (i = 7; i <= NF; i++) mount = mount " " $i
+        if (use ~ /^[0-9]+$/) print use "\t" mount }')
+
+    read -r total free < <(awk '$1 == "MemTotal:" { t = $2 } $1 == "MemAvailable:" { a = $2 }
+        END { print t + 0, a + 0 }' "$ROOT/proc/meminfo" 2>/dev/null)
+    if [ "${total:-0}" -eq 0 ]; then
+        note "Memory could not be checked"
+    elif [ $((free * 100 / total)) -lt 10 ]; then
+        attention "Memory is almost full: $((free * 100 / total))% free"
+    else
+        good "Memory: $((free * 100 / total))% free"
+    fi
+
+    if line=$(apt-get -s full-upgrade 2>&1); then
+        updates=$(grep -c '^Inst ' <<< "$line")
+        if [ "$updates" -gt 0 ]; then
+            attention "$updates update(s) waiting. Install them with --update or --full-upgrade"
+        else
+            good "No updates waiting, as of the last package list refresh"
+        fi
+    else
+        attention "APT reports a problem: $(last_error "$line")"
+    fi
+
+    if [ -n "$(dpkg --audit 2>&1)" ]; then
+        attention "Some packages are broken or half installed. Fix them with --repair"
+    else
+        good "No broken packages"
+    fi
+
+    if ! failed=$(systemctl list-units --failed --plain --no-legend 2>/dev/null); then
+        note "Services could not be checked"
+    elif [ -n "$failed" ]; then
+        attention "Failed services: $(awk '{ print $1 }' <<< "$failed" | paste -sd ' ')"
+    else
+        good "No failed services"
+    fi
+
+    if needs_restart; then
+        attention "Restart the computer to finish an earlier update"
+    else
+        good "No restart needed"
+    fi
+}
+
+has_firewall() {
+    ufw status 2>/dev/null | grep -q '^Status: active' && return 0
+    systemctl is-active --quiet firewalld 2>/dev/null && return 0
+    # An input chain that accepts everything and has no rules does not count.
+    nft list ruleset 2>/dev/null | awk '
+        /hook input/ { input = 1; if (/policy drop/) found = 1; next }
+        /}/ { input = 0 }
+        input && NF { found = 1 }
+        END { exit !found }' && return 0
+    iptables -S INPUT 2>/dev/null | grep -qv '^-P INPUT ACCEPT$'
+}
+
+security_check() {
+    local names settings ports
+    names=$(awk -F: '$3 == 0 && $1 != "root" { print $1 }' "$ROOT/etc/passwd" | paste -sd ' ')
+    if [ -n "$names" ]; then
+        attention "Accounts with full admin rights besides root: $names"
+    else
+        good "Only root has the root user ID"
+    fi
+
+    if ! names=$(awk -F: '$2 == "" { print $1 }' "$ROOT/etc/shadow" 2>/dev/null); then
+        note "Passwords could not be checked"
+    elif [ -n "$names" ]; then
+        attention "Accounts without a password: $(paste -sd ' ' <<< "$names")"
+    else
+        good "No account has an empty password"
+    fi
+
+    if ! command -v sshd > /dev/null; then
+        good "SSH server is not installed"
+    elif ! settings=$(sshd -T 2>/dev/null); then
+        note "SSH settings could not be read"
+    else
+        if grep -qix 'permitrootlogin yes' <<< "$settings"; then
+            attention "SSH lets root log in with a password. Set PermitRootLogin no in /etc/ssh/sshd_config"
+        else
+            good "SSH does not let root log in with a password"
+        fi
+        if grep -qix 'permitemptypasswords yes' <<< "$settings"; then
+            attention "SSH accepts empty passwords. Set PermitEmptyPasswords no in /etc/ssh/sshd_config"
+        else
+            good "SSH refuses empty passwords"
+        fi
+    fi
+
+    if has_firewall; then
+        good "Firewall rules are active"
+    else
+        attention "No firewall rules found. To turn one on: apt install ufw, then ufw enable (over SSH, run ufw allow ssh first)"
+    fi
+
+    if ! ports=$(ss -H -tulnp 2>/dev/null); then
+        note "Open ports could not be checked"
+        return
+    fi
+    ports=$(awk '{
+        port = $5; sub(/.*:/, "", port); address = $5; sub(/:[^:]*$/, "", address)
+        if (address ~ /^127\./ || address == "[::1]") next
+        program = "unknown program"
+        if (match($0, /users:\(\("[^"]*"/)) program = substr($0, RSTART + 9, RLENGTH - 10)
+        print port "/" $1 " (" program ")" }' <<< "$ports" | sort -u | sort -n)
+    if [ -z "$ports" ]; then
+        good "No program accepts connections from other computers"
+    else
+        note "Ports other computers may reach. Check that you know each one:"
+        printf '%s\n' "$ports" | sed 's/^/               /'
+    fi
+}
+
+network_check() {
+    local address gateway replies=no
+    network_ok=yes
+    address=$(ip -o addr show scope global 2>/dev/null | awk '{ print $2 " " $4 }' | paste -sd ' ')
+    if [ -n "$address" ]; then
+        good "This computer has an address: $address"
+    else
+        network_ok=no
+        attention "No network address. Check the cable or the Wi-Fi connection"
+    fi
+
+    gateway=$(ip route show default 2>/dev/null | awk '$2 == "via" { print $3; exit }')
+    if [ -z "$gateway" ]; then
+        note "No router address found"
+    elif ping -c 1 -W 2 "$gateway" > /dev/null 2>&1; then
+        good "The router $gateway replies"
+    else
+        note "The router $gateway does not reply to ping. Some routers never do"
+    fi
+
+    if ping -c 1 -W 3 1.1.1.1 > /dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 > /dev/null 2>&1; then
+        replies=yes
+        good "The internet replies"
+    fi
+    if getent ahosts deb.debian.org > /dev/null 2>&1; then
+        good "DNS works: website names can be looked up"
+        [ "$replies" = yes ] || note "The internet does not reply to ping. Some networks block it"
+    else
+        network_ok=no
+        attention "DNS does not work: website names cannot be looked up"
+        [ "$replies" = yes ] || attention "The internet does not reply"
+    fi
+}
+
+network_mode() {
+    local service found="" output
+    network_check
+    [ "$network_ok" = yes ] && return 0
+    [ "$DRY_RUN" = yes ] && return 1
+    for service in NetworkManager systemd-networkd networking; do
+        systemctl is-active --quiet "$service" 2>/dev/null && { found=$service; break; }
+    done
+    echo
+    if [ -z "$found" ]; then
+        echo "No running network service was found to restart."
+        return 1
+    fi
+    echo "Restarting $found may fix this. It briefly disconnects you, also from SSH."
+    ask "${YELLOW}Restart $found?${RESET}" || return 1
+    if ! output=$(systemctl restart "$found" 2>&1); then
+        echo "${RED}FAILED${RESET}  Restart $found: $(last_error "$output")"
+        return 1
+    fi
+    echo "Waiting for the network..."
+    sleep 10
+    echo
+    good_count=0 attention_count=0
+    network_check
+    echo
+    if [ "$network_ok" = yes ]; then
+        echo "${GREEN}PASSED${RESET}  The network works again"
+    else
+        echo "${RED}FAILED${RESET}  The restart did not fix the network"
+        return 1
+    fi
+}
+
+big_files() {
+    local files
+    echo "Looking for big files. This can take a few minutes."
+    echo
+    # /home can be a separate disk, so it is searched by name too. sort -u drops
+    # what is found twice.
+    files=$(find "$ROOT/" "$ROOT/home" -ignore_readdir_race -xdev -type f -size +100M -printf '%s\t%p\n' 2>/dev/null |
+        tr '\001-\010\013-\037\177' '?' | sort -u | sort -rn | head -n 15)
+    if [ -z "$files" ]; then
+        echo "No files over 100 MB."
+    else
+        echo "${BOLD}Largest files over 100 MB${RESET}"
+        list_sizes <<< "$files"
+    fi
+    echo
+    echo "${BOLD}Largest folders in /home, /root, /var, /opt and /usr/local${RESET}"
+    du -xk --max-depth=2 "$ROOT"/{home,root,var,opt,usr/local} 2>/dev/null |
+        tr '\001-\010\013-\037\177' '?' | sort -rn | head -n 15 |
+        awk -F '\t' '{ printf "%.0f\t%s\n", $1 * 1024, $2 }' | list_sizes
+    echo
+    echo "Nothing was deleted. Be sure what a file is before you remove it."
+}
+
+list_sizes() { # reads "bytes<tab>path" lines
+    local size path
+    while IFS=$'\t' read -r size path; do
+        printf '  %8s  %s\n' "$(human "$size")" "$path"
+    done
+}
+
 menu() {
     local choice
     echo "Update and repair"
-    echo "  1) Update          refresh the package lists and install updates"
-    echo "  2) Full upgrade    same, but may also remove packages to finish"
-    echo "  3) Old kernels     remove them, keeping the running one and a spare"
-    echo "  4) Repair          finish interrupted installs, fix broken packages"
+    echo "   1) Update        refresh the package lists and install updates"
+    echo "   2) Full upgrade  same, but may also remove packages to finish"
+    echo "   3) Old kernels   remove them, keeping the running one and a spare"
+    echo "   4) Repair        finish interrupted installs, fix broken packages"
     echo "Clean"
-    echo "  5) Quick           trash, thumbnails, APT cache, old temporary files"
-    echo "  6) Standard        quick, plus unused packages and leftover config"
-    echo "  7) Deep            standard, plus old kernels, logs, crash reports"
-    echo "  8) Custom          choose each item yourself"
-    echo "  Q) Quit"
+    echo "   5) Quick         trash, thumbnails, APT cache, old temporary files"
+    echo "   6) Standard      quick, plus unused packages and leftover config"
+    echo "   7) Deep          standard, plus old kernels, logs, crash reports"
+    echo "   8) Custom        choose each item yourself"
+    echo "Check"
+    echo "   9) Check-up      disk, memory, updates, services, restart needed"
+    echo "  10) Security      accounts, SSH, firewall and open ports"
+    echo "  11) Network       find problems, offer to restart the network service"
+    echo "  12) Big files     list the largest files and folders"
+    echo "   Q) Quit"
     while true; do
         printf 'Choose a mode: '
         read -r choice || { echo; exit 0; }
@@ -354,8 +593,12 @@ menu() {
             6) MODE=standard; return ;;
             7) MODE=deep; return ;;
             8) MODE=custom; return ;;
+            9) MODE=check; return ;;
+            10) MODE=security; return ;;
+            11) MODE=network; return ;;
+            12) MODE=big-files; return ;;
             q) exit 0 ;;
-            *) echo "Please type a number from 1 to 8, or Q." ;;
+            *) echo "Please type a number from 1 to 12, or Q." ;;
         esac
     done
 }
@@ -363,7 +606,7 @@ menu() {
 MODE="" DRY_RUN=no VERBOSE=no
 while [ $# -gt 0 ]; do
     case "$1" in
-        --update|--full-upgrade|--old-kernels|--repair|--quick|--standard|--deep|--custom) MODE=${1#--} ;;
+        --check|--security|--network|--big-files|--update|--full-upgrade|--old-kernels|--repair|--quick|--standard|--deep|--custom) MODE=${1#--} ;;
         --dry-run) DRY_RUN=yes ;;
         --verbose) VERBOSE=yes ;;
         --tmp-days)
@@ -382,6 +625,20 @@ done
 echo "${BOLD}Linux Helper Script by Ghost${RESET}"
 echo
 [ -n "$MODE" ] || menu
+
+status=0
+case "$MODE" in
+    big-files) big_files; exit 0 ;;
+    check) check_up ;;
+    security) security_check ;;
+    network) network_mode || status=1 ;;
+esac
+case "$MODE" in
+    check|security|network)
+        echo
+        echo "$good_count OK, $attention_count need attention."
+        exit "$status" ;;
+esac
 
 case "$MODE" in
     update) tasks=(upgrade) ;;
