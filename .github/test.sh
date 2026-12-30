@@ -48,6 +48,9 @@ healthy() {
     esac
 }
 
+unhealthy() { ! healthy; }
+runs() { hash -r; if [ "$1" = tmux ]; then tmux -V; else git --version; fi; }
+
 echo "== Prepare"
 case "$PKG" in
     apt) apt-get -qq update && apt-get -qq -y install iproute2 iputils-ping procps ;;
@@ -85,18 +88,20 @@ check "--setup works" passed
 for tool in git tmux tree; do check "$tool was installed" command -v "$tool"; done
 
 echo "== Repair"
+# Removes a package that another one needs. DNF itself uses libevent, so there
+# it is git-core instead.
+broken=tmux
 case "$PKG" in
-    apt) dpkg --remove --force-depends "$(dpkg-query -W -f='${Package}\n' 'libevent-core*' | head -n 1)" ;;
-    dnf) rpm -e --nodeps libevent ;;
+    apt) dpkg --remove --force-depends "$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'libevent-core*' | awk '$1 == "ii" { print $2; exit }')" ;;
+    dnf) broken=git; rpm -e --nodeps git-core ;;
     pacman) pacman -Rdd --noconfirm libevent ;;
 esac > /dev/null 2>&1
-if healthy > /dev/null 2>&1; then
-    output="libevent could not be removed"; check "the test could break a package" false
-fi
+output="nothing is broken"
+check "the test broke a package" unhealthy
 helper '' --check;      check "--check sees the broken package" says 'ATTENTION.*(broken|reports a problem)'
 helper 'y\n' --repair;  check "--repair works" passed
 check "packages are healthy after the repair" healthy
-check "tmux runs again" tmux -V
+check "$broken runs again" runs "$broken"
 
 echo "== Clean"
 echo x > /var/log/example.log.1

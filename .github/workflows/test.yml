@@ -27,6 +27,6 @@ jobs:
           - { system: Ubuntu, image: 'ubuntu:latest' }
           - { system: Kali, image: 'kalilinux/kali-rolling:latest' }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # A throwaway container, because the tests really install and remove packages.
       - run: docker run --rm -v "$PWD:/work:ro" "${{ matrix.image }}" bash /work/.github/test.sh

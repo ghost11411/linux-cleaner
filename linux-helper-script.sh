@@ -145,7 +145,9 @@ human() { numfmt --to=iec --suffix=B "$1"; }
 
 last_error() { # output of a failed command
     local line
-    line=$(grep -E '^(E|[Ee]rror): ' <<< "$1" | tail -n 1)
+    line=$(grep -E '^(E|[Ee]rror): *[^ ]' <<< "$1" | tail -n 1)
+    # DNF puts the reason on the lines after "Error:".
+    [ -n "$line" ] || line=$(sed -nE 's/^ *(Problem[^:]*: .*)/\1/p' <<< "$1" | head -n 1)
     [ -n "$line" ] || line=$(grep -v '^[[:space:]]*$' <<< "$1" | tail -n 1)
     echo "${line:-no reason was given}"
 }
@@ -524,8 +526,9 @@ scan_unused_packages() {
         pacman)
             orphans=$(pacman -Qdtq 2>/dev/null)
             [ -n "$orphans" ] || return
+            # pacman does not accept -n together with --print.
             # shellcheck disable=SC2086
-            if ! out=$(pacman -Rns --print --print-format '%n' $orphans 2>&1); then
+            if ! out=$(pacman -Rs --print --print-format '%n' $orphans 2>&1); then
                 SCAN_ERROR[packages]=$(last_error "$out")
                 return
             fi
@@ -593,7 +596,12 @@ change_packages() {
         dnf:upgrade) dnf -y upgrade ;;
         dnf:full_upgrade) dnf -y upgrade --allowerasing ;;
         dnf:setup) dnf -y install "${setup_packages[@]}" ;;
-        dnf:repair) dnf -y distro-sync && still_broken ;;
+        dnf:repair)
+            dnf -y distro-sync || return 1
+            # That does not bring back a package another one needs, so do it here.
+            mapfile -t missing < <(package_problems | sed -nE 's/.*missing requires? (of )?"?([^"]+)"?$/\2/p' | sort -u)
+            [ ${#missing[@]} -eq 0 ] || dnf -y install "${missing[@]}" || return 1
+            still_broken ;;
         dnf:apt_cache) dnf clean packages ;;
         dnf:packages) dnf -y autoremove ;;
         pacman:upgrade|pacman:full_upgrade) pacman -Syu --noconfirm ;;
@@ -1240,6 +1248,8 @@ choose_software() {
     for number in "${choice[@]}"; do
         for package in ${groups[$((number - 1))]}; do
             grep -Fxq -- "$package" <<< "$installed" && continue
+            # Another package can already do the job, such as curl-minimal for curl.
+            [ "$PKG" = dnf ] && rpm -q --whatprovides "$package" > /dev/null 2>&1 && continue
             [[ " ${setup_packages[*]} " == *" $package "* ]] && continue
             if is_available "$package"; then
                 setup_packages+=("$package")
@@ -1427,6 +1437,7 @@ for task in "${tasks[@]}"; do
 done
 
 if [ ${#selected[@]} -eq 0 ]; then
+    [ ${#SCAN_ERROR[@]} -eq 0 ] || empty="Not everything could be checked. The summary shows why."
     echo "$empty"
 elif [ "$DRY_RUN" = yes ]; then
     [ "$total" -gt 0 ] && echo "Up to $(human "$total") could be freed."
