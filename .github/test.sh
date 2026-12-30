@@ -55,7 +55,9 @@ echo "== Prepare"
 case "$PKG" in
     apt) apt-get -qq update && apt-get -qq -y install iproute2 iputils-ping procps ;;
     dnf) dnf -q -y install findutils gawk procps-ng iproute iputils util-linux ;;
-    pacman) pacman -Sy --noconfirm --needed iproute2 iputils procps-ng ;;
+    # Marked as wanted, so cleaning unused packages does not remove them.
+    pacman) pacman -Sy --noconfirm --needed iproute2 iputils procps-ng &&
+        pacman -D --asexplicit iproute2 iputils procps-ng ;;
 esac > /dev/null 2>&1
 
 echo "== Help and wrong options"
