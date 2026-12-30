@@ -1,0 +1,32 @@
+name: Test
+
+on:
+  push:
+    paths: ['linux-helper-script.sh', '.github/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.system }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Fedora, image: 'fedora:latest' }
+          - { system: Rocky Linux, image: 'rockylinux/rockylinux:9' }
+          - { system: AlmaLinux, image: 'almalinux:9' }
+          - { system: Arch, image: 'archlinux:latest' }
+          - { system: Manjaro, image: 'manjarolinux/base:latest' }
+          - { system: Debian, image: 'debian:stable' }
+          - { system: Ubuntu, image: 'ubuntu:latest' }
+          - { system: Kali, image: 'kalilinux/kali-rolling:latest' }
+    steps:
+      - uses: actions/checkout@v4
+      # A throwaway container, because the tests really install and remove packages.
+      - run: docker run --rm -v "$PWD:/work:ro" "${{ matrix.image }}" bash /work/.github/test.sh
