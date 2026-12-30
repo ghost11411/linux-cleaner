@@ -83,7 +83,7 @@ declare -A LABEL=(
     [setup]="New software"
     [repair]="Broken or half-installed packages"
 )
-declare -A COUNT SIZE ITEMS NOTE SCAN_ERROR
+declare -A COUNT=() SIZE=() ITEMS=() NOTE=() SCAN_ERROR=()
 
 RED="" GREEN="" YELLOW="" BOLD="" RESET=""
 if [ -t 1 ]; then
@@ -524,7 +524,8 @@ scan_unused_packages() {
             out=$(dnf_plan autoremove) || { SCAN_ERROR[packages]=$out; return; }
             ITEMS[packages]=$(awk '{ print $2 }' <<< "$out") ;;
         pacman)
-            orphans=$(pacman -Qdtq 2>/dev/null)
+            # Leaves out what the system marks as never to be removed.
+            orphans=$(pacman -Qdtq 2>/dev/null | grep -vFx -- "$(pacman-conf HoldPkg 2>/dev/null)")
             [ -n "$orphans" ] || return
             # pacman does not accept -n together with --print.
             # shellcheck disable=SC2086
