@@ -1,5 +1,7 @@
 # Linux Helper Script
 
+[![Test](https://github.com/ghost11411/linux-helper-script/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/ghost11411/linux-helper-script/actions/workflows/test.yml)
+
 Updates, repairs, cleans, checks and sets up Linux computers. Before it changes anything it shows what would change and asks **Y or N**. Afterwards it lists what passed and what failed.
 
 ## Supported systems
@@ -12,7 +14,7 @@ Updates, repairs, cleans, checks and sets up Linux computers. Before it changes 
 
 Systems that update as one image, such as Fedora Silverblue and SteamOS, are not supported.
 
-Fedora and Arch support is new and has only been tested with simulated package tools. Please start with `--dry-run` and open an issue if something looks wrong.
+Every change to the script is tested automatically on Kali, Debian, Ubuntu, Fedora, Rocky Linux, AlmaLinux, Arch and Manjaro. The tests install, update, break, repair and clean real packages, and run the check-up, security, network and big file checks. They run in containers, so removing old kernels, disk health, startup, sound and clock fixes are not covered. Try `--dry-run` first, and open an issue if something looks wrong.
 
 ## Use
 
