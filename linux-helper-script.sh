@@ -528,8 +528,11 @@ scan_unused_packages() {
             orphans=$(pacman -Qdtq 2>/dev/null | grep -vFx -- "$(pacman-conf HoldPkg 2>/dev/null)")
             [ -n "$orphans" ] || return
             # pacman does not accept -n together with --print.
+            # Without -s, packages that only the unused ones needed stay for the next
+            # run. That is used when one of them is protected.
             # shellcheck disable=SC2086
-            if ! out=$(pacman -Rs --print --print-format '%n' $orphans 2>&1); then
+            if ! out=$(pacman -Rs --print --print-format '%n' $orphans 2>&1 < /dev/null) &&
+                ! out=$(pacman -R --print --print-format '%n' $orphans 2>&1 < /dev/null); then
                 SCAN_ERROR[packages]=$(last_error "$out")
                 return
             fi
@@ -613,7 +616,7 @@ change_packages() {
             [ ${#missing[@]} -eq 0 ] || pacman -S --noconfirm --needed --asdeps "${missing[@]}" || return 1
             still_broken ;;
         pacman:apt_cache) rm -f -- "${list[@]}" ;;
-        pacman:packages) pacman -Rns --noconfirm "${list[@]}" ;;
+        pacman:packages) pacman -Rn --noconfirm "${list[@]}" ;;
         *:old_kernels) remove_kernels "${list[@]}" ;;
     esac
 }
